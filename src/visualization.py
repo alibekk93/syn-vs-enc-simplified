@@ -2118,7 +2118,9 @@ def _draw_roc_panel(ax, curves, fpr_grid, band_labels, annotate_labels,
 
 
 def _roc_grid_figure(preds, cfg, *, panel_curves, band_labels, annotate_labels,
-                     legend_handles, save_name, save_dir=FIGURES_DIR, legend_ncol=None):
+                     legend_handles, save_name, save_dir=FIGURES_DIR, legend_ncol=None,
+                     draw_panel=None, xlabel="False Positive Rate",
+                     ylabel="True Positive Rate"):
     """
     Shared N-dataset x N-model ROC multipanel scaffold (datasets on rows, see
     _grid_fig_height).
@@ -2127,6 +2129,10 @@ def _roc_grid_figure(preds, cfg, *, panel_curves, band_labels, annotate_labels,
     legend_handles : list of Line2D for the shared bottom legend.
     legend_ncol    : columns in the shared legend (defaults to a single row, capped
                      at 6 so a long precision legend wraps instead of overflowing).
+    draw_panel     : optional draw_panel(ax, curves) replacing the ROC panel drawer,
+                     so other per-sample-score figures (calibration) reuse this grid.
+                     band_labels / annotate_labels are only used by the ROC drawer.
+    xlabel, ylabel : bottom-row x label and the shared y label.
     Mirrors the layout/margins of plot_synth_scale_lines_multipanel.
     """
     import math
@@ -2162,7 +2168,9 @@ def _roc_grid_figure(preds, cfg, *, panel_curves, band_labels, annotate_labels,
         for c, model in enumerate(models):
             ax = axes[r, c]
             curves = panel_curves(preds, dataset, model, cfg)
-            if curves:
+            if curves and draw_panel is not None:
+                draw_panel(ax, curves)
+            elif curves:
                 _draw_roc_panel(ax, curves, _ROC_FPR_GRID, band_labels,
                                 annotate_labels, n_boot, seed, zoom=zoom)
 
@@ -2173,7 +2181,7 @@ def _roc_grid_figure(preds, cfg, *, panel_curves, band_labels, annotate_labels,
             if r == 0:
                 ax.set_title(_abbrev_model(model), fontsize=label_fs, pad=4)
             if r == n_row - 1:
-                ax.set_xlabel("False Positive Rate", fontsize=label_fs, labelpad=3)
+                ax.set_xlabel(xlabel, fontsize=label_fs, labelpad=3)
             if c == 0:
                 ax.set_ylabel(_dataset_row_label(dataset), fontsize=label_fs,
                               labelpad=3)
@@ -2182,7 +2190,7 @@ def _roc_grid_figure(preds, cfg, *, panel_curves, band_labels, annotate_labels,
 
     # The per-row y-axis now names the dataset, so the quantity it measures is
     # stated once for the whole grid.
-    fig.supylabel("True Positive Rate", fontsize=label_fs, x=0.012)
+    fig.supylabel(ylabel, fontsize=label_fs, x=0.012)
 
     fig.legend(
         handles=legend_handles,
@@ -2202,6 +2210,20 @@ def _roc_grid_figure(preds, cfg, *, panel_curves, band_labels, annotate_labels,
     plt.close(fig)
 
 
+def _primary_trio(cfg):
+    """
+    The primary-RQ mode trio shared by the ROC and calibration figures, so the two
+    cannot drift apart: (raw_mode, label, short, color, linestyle, marker).
+    Distinct line styles (and markers, where points are drawn) keep the trio
+    separable in greyscale on top of the colorblind-safe hues.
+    """
+    return [
+        ("standard", "Real",      "R", _mode_color(cfg, "standard"), "-",              "o"),
+        ("arf_100",  "ARF",       "A", _mode_color(cfg, "arf"),      (0, (5, 1.5)),    "s"),
+        ("fhe_8",    "FHE 8-bit", "F", _mode_color(cfg, "fhe_8"),    (0, (3, 1, 1, 1)), "^"),
+    ]
+
+
 def plot_roc_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
                                 viz_cfg_path="config/visualization.yaml"):
     """
@@ -2218,13 +2240,8 @@ def plot_roc_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
     arf_color  = _mode_color(cfg, "arf")
     fhe_color  = _mode_color(cfg, "fhe_8")
 
-    # (raw_mode, label, short, color, linestyle). Distinct line styles keep the
-    # trio separable in greyscale on top of the colorblind-safe hues.
-    spec = [
-        ("standard", "Real",      "R", real_color, "-"),
-        ("arf_100",  "ARF",       "A", arf_color,  (0, (5, 1.5))),
-        ("fhe_8",    "FHE 8-bit", "F", fhe_color,  (0, (3, 1, 1, 1))),
-    ]
+    # (raw_mode, label, short, color, linestyle); the marker is unused here.
+    spec = [s[:5] for s in _primary_trio(cfg)]
 
     def panel_curves(preds, dataset, model, cfg):
         avail = preds.get(dataset, {}).get(model, {})
@@ -2341,6 +2358,219 @@ def plot_roc_fhe_precision_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
         save_dir=save_dir,
         legend_ncol=4,
     )
+
+
+# ===========================================================
+# CALIBRATION (INTERCEPT / SLOPE)
+# ===========================================================
+#
+# Same grid and mode trio as the primary ROC figure. Each panel draws, per mode,
+# the logistic recalibration curve expit(a + b * logit(p)) over that mode's observed
+# prediction range (no extrapolation) plus a few equal-count bin means as the raw
+# evidence, and prints the calibration intercept and slope (Van Calster et al.'s
+# calibration hierarchy):
+#   alpha (calibration-in-the-large): intercept of logit P(y=1) = alpha + offset(logit p);
+#                                     ideal 0, > 0 means risks are under-estimated.
+#   beta  (calibration slope)       : b in logit P(y=1) = a + b * logit p;
+#                                     ideal 1, < 1 means predictions are too extreme.
+# Probabilities are clipped to [eps, 1 - eps] before the logit, since RF emits exact
+# 0/1 scores.
+
+_CALIBRATION_DEFAULTS = {"n_bins": 5, "eps": 1e-4}
+
+
+def _calibration_cfg(cfg):
+    """Calibration settings with hardcoded fallbacks, overlaid by any `calibration:` config."""
+    d = dict(_CALIBRATION_DEFAULTS)
+    d.update(cfg.get("calibration", {}) or {})
+    return d
+
+
+def _logistic_newton(X, y, offset, n_iter=50, tol=1e-8):
+    """
+    Maximum-likelihood logistic regression of y on X (with a fixed offset) by
+    Newton-Raphson. Returns the coefficient vector, or NaNs when the fit does not
+    converge (e.g. separation) or y has a single class.
+    """
+    from scipy.special import expit
+
+    nan = np.full(X.shape[1], np.nan)
+    if np.unique(y).size < 2:
+        return nan
+    coef = np.zeros(X.shape[1])
+    ridge = 1e-9 * np.eye(X.shape[1])
+    for _ in range(n_iter):
+        p = expit(offset + X @ coef)
+        w = p * (1.0 - p)
+        try:
+            step = np.linalg.solve(X.T @ (X * w[:, None]) + ridge, X.T @ (y - p))
+        except np.linalg.LinAlgError:
+            return nan
+        coef = coef + step
+        if not np.all(np.isfinite(coef)):
+            return nan
+        if np.max(np.abs(step)) < tol:
+            return coef
+    return nan
+
+
+def _calibration_fit(y_true, y_proba, eps=_CALIBRATION_DEFAULTS["eps"]):
+    """(alpha, a, b): calibration-in-the-large alpha, and the recalibration line a + b*logit(p)."""
+    y = np.asarray(y_true, dtype=float)
+    p = np.clip(np.asarray(y_proba, dtype=float), eps, 1.0 - eps)
+    lp = np.log(p / (1.0 - p))
+    ones = np.ones((len(y), 1))
+    alpha = _logistic_newton(ones, y, offset=lp)[0]
+    a, b = _logistic_newton(np.column_stack([ones, lp]), y, offset=np.zeros(len(y)))
+    return float(alpha), float(a), float(b)
+
+
+def _calibration_intercept_slope(y_true, y_proba, eps=_CALIBRATION_DEFAULTS["eps"]):
+    """(alpha, beta): calibration intercept (ideal 0) and slope (ideal 1). NaN if the fit fails."""
+    alpha, _, beta = _calibration_fit(y_true, y_proba, eps)
+    return alpha, beta
+
+
+def _fmt_cal(v, signed=False):
+    """Compact calibration number: '+.04' / '−.12' / '.97' / '1.08'; 'n/a' for NaN."""
+    if v is None or not np.isfinite(v):
+        return "n/a"
+    s = f"{abs(v):.2f}"
+    s = s[1:] if s.startswith("0") else s
+    if v < 0 and s.strip(".0"):
+        return "−" + s
+    return ("+" + s) if signed and s.strip(".0") else s
+
+
+def _draw_calibration_panel(ax, curves, n_bins=5, eps=1e-4, fontsize=6):
+    """
+    Render one calibration panel.
+
+    curves : ordered list of dicts {label, short, color, linestyle, marker, y_true, y_proba}.
+    The alpha/beta block sits in the lower-right, the region that stays empty unless
+    a model over-predicts badly; a light white backing keeps it legible if a curve
+    does run through it.
+    """
+    from scipy.special import expit
+    from sklearn.calibration import calibration_curve
+
+    # Perfect-calibration diagonal first so curves sit on top.
+    ax.plot([0, 1], [0, 1], color="#9a9a9a", linestyle=(0, (1, 1)),
+            linewidth=0.8, zorder=1)
+
+    rows = []  # (short, alpha, beta, color) in curve order
+    for c in curves:
+        y = np.asarray(c["y_true"])
+        p = np.clip(np.asarray(c["y_proba"], dtype=float), 0.0, 1.0)
+        if np.unique(y).size < 2:
+            continue
+        alpha, a, b = _calibration_fit(y, p, eps)
+
+        if np.isfinite(a) and np.isfinite(b):
+            grid = np.linspace(max(p.min(), eps), min(p.max(), 1.0 - eps), 101)
+            line = expit(a + b * np.log(grid / (1.0 - grid)))
+            ax.plot(grid, line, color=c["color"], linestyle=c["linestyle"],
+                    linewidth=1.1, zorder=3, solid_capstyle="round")
+
+        frac_pos, mean_pred = calibration_curve(y, p, n_bins=n_bins, strategy="quantile")
+        ax.scatter(mean_pred, frac_pos, s=7, marker=c["marker"], color=c["color"],
+                   edgecolors="white", linewidths=0.3, zorder=4, clip_on=False)
+
+        rows.append((c["short"], alpha, b, c["color"]))
+
+    # alpha/beta block: grey header, then one coloured row per mode (first curve on
+    # top). Three right-aligned columns keep the decimals lined up.
+    backing = dict(facecolor="white", edgecolor="none", alpha=0.75, pad=0.2)
+    x_code, x_alpha, x_beta, dy = 0.62, 0.81, 0.98, 0.105
+    n = len(rows)
+    if n:
+        y_head = 0.05 + n * dy
+        for x, s in ((x_alpha, "α"), (x_beta, "β")):
+            ax.text(x, y_head, s, transform=ax.transAxes, ha="right", va="bottom",
+                    fontsize=fontsize, color="#555555", zorder=5, bbox=backing)
+    for i, (short, alpha, beta, color) in enumerate(rows):
+        y_row = 0.05 + (n - 1 - i) * dy
+        for x, s in ((x_code, short), (x_alpha, _fmt_cal(alpha, signed=True)),
+                     (x_beta, _fmt_cal(beta))):
+            ax.text(x, y_row, s, transform=ax.transAxes, ha="right", va="bottom",
+                    fontsize=fontsize, color=color, zorder=5, bbox=backing)
+
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_xticks([0.0, 0.5, 1.0])
+    ax.set_yticks([0.0, 0.5, 1.0])
+
+
+def _write_calibration_table(preds, path, eps):
+    """Intercept/slope for EVERY mode x dataset x model with scores, as a flat CSV."""
+    rows = []
+    for dataset, by_model in preds.items():
+        for model, by_mode in by_model.items():
+            for mode, (yt, yp) in by_mode.items():
+                alpha, beta = _calibration_intercept_slope(
+                    yt, np.clip(yp, 0.0, 1.0), eps)
+                rows.append({"mode": mode, "dataset": dataset, "model": model,
+                             "n": len(yt), "intercept": alpha, "slope": beta})
+    if not rows:
+        return
+    df = pd.DataFrame(rows).sort_values(["dataset", "model", "mode"])
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False, float_format="%.4f")
+
+
+def plot_calibration_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
+                                        viz_cfg_path="config/visualization.yaml"):
+    """
+    Primary-RQ calibration figure: Real vs ARF (scale 100) vs FHE 8-bit, one panel
+    per (dataset, model), with the calibration intercept and slope printed per mode.
+    Also writes the intercept/slope of every mode to results/calibration_intercept_slope.csv.
+    Saved as: calibration_primary_multipanel.{fmt}
+    """
+    from matplotlib.lines import Line2D
+
+    if cfg is None:
+        cfg = _load_viz_config(viz_cfg_path)
+    ccfg = _calibration_cfg(cfg)
+    n_bins, eps = int(ccfg["n_bins"]), float(ccfg["eps"])
+    spec = _primary_trio(cfg)
+
+    def panel_curves(preds, dataset, model, cfg):
+        avail = preds.get(dataset, {}).get(model, {})
+        return [
+            {"label": label, "short": short, "color": color, "linestyle": ls,
+             "marker": marker, "y_true": avail[raw][0], "y_proba": avail[raw][1]}
+            for raw, label, short, color, ls, marker in spec if raw in avail
+        ]
+
+    legend_names = {"standard": "Real", "arf_100": "ARF (best generator)",
+                    "fhe_8": "FHE 8-bit"}
+    legend_handles = [
+        Line2D([0], [0], color=color, linestyle=ls, linewidth=1.3, marker=marker,
+               markersize=3.5, markeredgecolor="white", markeredgewidth=0.3,
+               label=legend_names.get(raw, label))
+        for raw, label, _, color, ls, marker in spec
+    ]
+    legend_handles.append(
+        Line2D([0], [0], color="#9a9a9a", linestyle=(0, (1, 1)), linewidth=1.0,
+               label="Perfect calibration")
+    )
+
+    _roc_grid_figure(
+        preds, cfg,
+        panel_curves=panel_curves,
+        band_labels=set(),
+        annotate_labels=set(),
+        legend_handles=legend_handles,
+        save_name="calibration_primary_multipanel",
+        save_dir=save_dir,
+        draw_panel=lambda ax, curves: _draw_calibration_panel(
+            ax, curves, n_bins=n_bins, eps=eps),
+        xlabel="Predicted probability",
+        ylabel="Observed proportion",
+    )
+
+    _write_calibration_table(preds, Path(save_dir).parent / "calibration_intercept_slope.csv",
+                             eps)
 
 
 # ===========================================================
@@ -2873,6 +3103,7 @@ def _render_multipanel_figures(df_all, cfg):
     if preds:
         plot_roc_primary_multipanel(preds, cfg=cfg)
         plot_roc_fhe_precision_multipanel(preds, cfg=cfg)
+        plot_calibration_primary_multipanel(preds, cfg=cfg)
 
 
 def generate_all_figures():

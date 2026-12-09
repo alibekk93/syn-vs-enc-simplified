@@ -216,6 +216,14 @@ log_scale_metrics:
 roc:
   zoom: [0.0, 0.5, 0.5, 1.0]   # [fpr_min, fpr_max, tpr_min, tpr_max]
 
+# Calibration multipanel (same grid and Real / ARF-100 / FHE-8 trio as the primary
+# ROC figure). Lines are logistic recalibration curves; dots are equal-count bins.
+# Each panel prints the calibration intercept (ideal 0) and slope (ideal 1); the
+# values for every mode also go to results/calibration_intercept_slope.csv.
+calibration:
+  n_bins: 5        # equal-count bins for the dots (~12 rows/bin at heart_disease n=61)
+  eps: 1.0e-4      # probability clip before the logit (RF emits exact 0/1); state it in the caption
+
 # Radar overview figure — one polar panel per mode, aggregated over all
 # datasets x models. Performance axes fill the TOP half (absolute [0,1] band);
 # resource-cost axes fill the BOTTOM half (log + min-max across the shown modes,
