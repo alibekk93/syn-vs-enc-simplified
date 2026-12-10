@@ -2365,10 +2365,13 @@ def plot_roc_fhe_precision_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
 # ===========================================================
 #
 # Same grid and mode trio as the primary ROC figure. Each panel draws, per mode,
-# the logistic recalibration curve expit(a + b * logit(p)) over that mode's observed
-# prediction range (no extrapolation) plus a few equal-count bin means as the raw
-# evidence, and prints the calibration intercept and slope (Van Calster et al.'s
-# calibration hierarchy):
+# the logistic recalibration curve expit(a + b * logit(p)) over the central
+# `line_pct` range of that mode's predictions (the tails, where a few extreme scores
+# drive the fit, are not drawn) plus a few equal-count bin means as the raw
+# evidence. Real also carries a 95% bootstrap band of its recalibration curve, so the
+# reader can see how much of an S-shape is sampling noise; the other modes get no
+# band, which would triple the clutter. Each panel prints the calibration intercept
+# and slope (Van Calster et al.'s calibration hierarchy):
 #   alpha (calibration-in-the-large): intercept of logit P(y=1) = alpha + offset(logit p);
 #                                     ideal 0, > 0 means risks are under-estimated.
 #   beta  (calibration slope)       : b in logit P(y=1) = a + b * logit p;
@@ -2376,7 +2379,19 @@ def plot_roc_fhe_precision_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
 # Probabilities are clipped to [eps, 1 - eps] before the logit, since RF emits exact
 # 0/1 scores.
 
-_CALIBRATION_DEFAULTS = {"n_bins": 5, "eps": 1e-4}
+_CALIBRATION_DEFAULTS = {"n_bins": 5, "eps": 1e-4, "line_pct": (2.5, 97.5)}
+
+# Bin dots are the evidence and the recalibration line is the summary, so the dots
+# carry full colour while the lines are washed 25% toward white. Dot area is 1.5^2
+# times the original s=7, i.e. 50% larger in diameter.
+_CAL_LINE_PALE = 0.25
+_CAL_MARKER_S = 7 * 1.5 ** 2
+
+
+def _pale(color, amount=_CAL_LINE_PALE):
+    """`color` blended `amount` of the way toward white."""
+    rgb = np.asarray(mcolors.to_rgb(color))
+    return mcolors.to_hex(rgb + (1.0 - rgb) * amount)
 
 
 def _calibration_cfg(cfg):
@@ -2431,6 +2446,37 @@ def _calibration_intercept_slope(y_true, y_proba, eps=_CALIBRATION_DEFAULTS["eps
     return alpha, beta
 
 
+def _recalibration_band(y_true, y_proba, grid, eps, n=1000, seed=42,
+                        lo_pct=2.5, hi_pct=97.5):
+    """
+    Percentile bootstrap band (lo, hi) of the recalibration curve on `grid`, or None.
+
+    Same resampling scheme and seed as the reported bootstrap metrics (see
+    _bootstrap_tpr_band). Each resample refits a + b*logit(p); resamples whose fit
+    fails (single class, separation) are dropped.
+    """
+    from scipy.special import expit
+
+    y = np.asarray(y_true, dtype=float)
+    p = np.clip(np.asarray(y_proba, dtype=float), eps, 1.0 - eps)
+    lp = np.log(p / (1.0 - p))
+    grid_lp = np.log(grid / (1.0 - grid))
+    X = np.column_stack([np.ones(len(y)), lp])
+    zeros = np.zeros(len(y))
+    rng = np.random.default_rng(seed)
+
+    curves = []
+    for _ in range(n):
+        idx = rng.integers(0, len(y), size=len(y))
+        a, b = _logistic_newton(X[idx], y[idx], offset=zeros)
+        if np.isfinite(a) and np.isfinite(b):
+            curves.append(expit(a + b * grid_lp))
+    if len(curves) < 2:
+        return None
+    curves = np.vstack(curves)
+    return np.percentile(curves, lo_pct, axis=0), np.percentile(curves, hi_pct, axis=0)
+
+
 def _fmt_cal(v, signed=False):
     """Compact calibration number: '+.04' / '−.12' / '.97' / '1.08'; 'n/a' for NaN."""
     if v is None or not np.isfinite(v):
@@ -2442,11 +2488,14 @@ def _fmt_cal(v, signed=False):
     return ("+" + s) if signed and s.strip(".0") else s
 
 
-def _draw_calibration_panel(ax, curves, n_bins=5, eps=1e-4, fontsize=6):
+def _draw_calibration_panel(ax, curves, n_bins=5, eps=1e-4, line_pct=(2.5, 97.5),
+                            band_labels=("Real",), n_boot=1000, seed=42, fontsize=6):
     """
     Render one calibration panel.
 
-    curves : ordered list of dicts {label, short, color, linestyle, marker, y_true, y_proba}.
+    curves      : ordered list of dicts {label, short, color, linestyle, marker, y_true, y_proba}.
+    line_pct    : percentiles of each mode's predictions bounding its drawn line.
+    band_labels : labels that get a 95% bootstrap band around their line.
     The alpha/beta block sits in the lower-right, the region that stays empty unless
     a model over-predicts badly; a light white backing keeps it legible if a curve
     does run through it.
@@ -2466,14 +2515,21 @@ def _draw_calibration_panel(ax, curves, n_bins=5, eps=1e-4, fontsize=6):
             continue
         alpha, a, b = _calibration_fit(y, p, eps)
 
-        if np.isfinite(a) and np.isfinite(b):
-            grid = np.linspace(max(p.min(), eps), min(p.max(), 1.0 - eps), 101)
+        p_lo, p_hi = np.percentile(p, line_pct)
+        p_lo, p_hi = max(p_lo, eps), min(p_hi, 1.0 - eps)
+        if np.isfinite(a) and np.isfinite(b) and p_hi > p_lo:
+            grid = np.linspace(p_lo, p_hi, 101)
+            if c["label"] in band_labels:
+                band = _recalibration_band(y, p, grid, eps, n=n_boot, seed=seed)
+                if band is not None:
+                    ax.fill_between(grid, band[0], band[1], color=c["color"],
+                                    alpha=0.15, linewidth=0, zorder=2)
             line = expit(a + b * np.log(grid / (1.0 - grid)))
-            ax.plot(grid, line, color=c["color"], linestyle=c["linestyle"],
+            ax.plot(grid, line, color=_pale(c["color"]), linestyle=c["linestyle"],
                     linewidth=1.1, zorder=3, solid_capstyle="round")
 
         frac_pos, mean_pred = calibration_curve(y, p, n_bins=n_bins, strategy="quantile")
-        ax.scatter(mean_pred, frac_pos, s=7, marker=c["marker"], color=c["color"],
+        ax.scatter(mean_pred, frac_pos, s=_CAL_MARKER_S, marker=c["marker"], color=c["color"],
                    edgecolors="white", linewidths=0.3, zorder=4, clip_on=False)
 
         rows.append((c["short"], alpha, b, c["color"]))
@@ -2532,6 +2588,8 @@ def plot_calibration_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
         cfg = _load_viz_config(viz_cfg_path)
     ccfg = _calibration_cfg(cfg)
     n_bins, eps = int(ccfg["n_bins"]), float(ccfg["eps"])
+    line_pct = tuple(float(v) for v in ccfg["line_pct"])
+    n_boot, seed = _bootstrap_settings()
     spec = _primary_trio(cfg)
 
     def panel_curves(preds, dataset, model, cfg):
@@ -2545,8 +2603,9 @@ def plot_calibration_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
     legend_names = {"standard": "Real", "arf_100": "ARF (best generator)",
                     "fhe_8": "FHE 8-bit"}
     legend_handles = [
-        Line2D([0], [0], color=color, linestyle=ls, linewidth=1.3, marker=marker,
-               markersize=3.5, markeredgecolor="white", markeredgewidth=0.3,
+        Line2D([0], [0], color=_pale(color), linestyle=ls, linewidth=1.3, marker=marker,
+               markersize=3.5 * 1.5, markerfacecolor=color,
+               markeredgecolor="white", markeredgewidth=0.3,
                label=legend_names.get(raw, label))
         for raw, label, _, color, ls, marker in spec
     ]
@@ -2564,7 +2623,8 @@ def plot_calibration_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
         save_name="calibration_primary_multipanel",
         save_dir=save_dir,
         draw_panel=lambda ax, curves: _draw_calibration_panel(
-            ax, curves, n_bins=n_bins, eps=eps),
+            ax, curves, n_bins=n_bins, eps=eps, line_pct=line_pct,
+            band_labels=("Real",), n_boot=n_boot, seed=seed),
         xlabel="Predicted probability",
         ylabel="Observed proportion",
     )
