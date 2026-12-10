@@ -2224,17 +2224,13 @@ def _primary_trio(cfg):
     ]
 
 
-def plot_roc_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
-                                viz_cfg_path="config/visualization.yaml"):
+def _primary_roc_parts(cfg):
     """
-    Primary-RQ ROC figure: Real vs best synthetic generator (ARF, scale 100) vs
-    FHE 8-bit, one panel per (dataset, model), each curve with a 95% TPR band.
-    Saved as: roc_curves_primary_multipanel.{fmt}
+    (panel_curves, labels, legend_handles) for the primary-RQ ROC trio, shared by the
+    full multipanel and the top-model figure so their styling cannot drift apart.
+    labels is the set of curve labels that get a 95% band and an AUC annotation.
     """
     from matplotlib.lines import Line2D
-
-    if cfg is None:
-        cfg = _load_viz_config(viz_cfg_path)
 
     real_color = _mode_color(cfg, "standard")
     arf_color  = _mode_color(cfg, "arf")
@@ -2270,6 +2266,20 @@ def plot_roc_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
             Line2D([0], [0], color="#9a9a9a", linestyle=(0, (1, 1)),
                    linewidth=1.0, label="Chance")
         )
+    return panel_curves, labels, legend_handles
+
+
+def plot_roc_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
+                                viz_cfg_path="config/visualization.yaml"):
+    """
+    Primary-RQ ROC figure: Real vs best synthetic generator (ARF, scale 100) vs
+    FHE 8-bit, one panel per (dataset, model), each curve with a 95% TPR band.
+    Saved as: roc_curves_primary_multipanel.{fmt}
+    """
+    if cfg is None:
+        cfg = _load_viz_config(viz_cfg_path)
+
+    panel_curves, labels, legend_handles = _primary_roc_parts(cfg)
 
     _roc_grid_figure(
         preds, cfg,
@@ -2280,6 +2290,130 @@ def plot_roc_primary_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
         save_name="roc_curves_primary_multipanel",
         save_dir=save_dir,
     )
+
+
+def _top_model_per_dataset(datasets, models):
+    """
+    {dataset: model} with the highest Real ROC-AUC per dataset.
+
+    Scores are the stored bootstrap medians (the numbers the tables and the panel AUC
+    labels print), rounded to 3 dp as the tables are, so a "tie" means the reader sees
+    the same value. Ties break on ARF (scale 100) + FHE 8-bit at the same rounding,
+    then alphabetically, so the pick is deterministic. Models with no stored Real
+    median are skipped.
+    """
+    def r3(mode, model, dataset):
+        v = _stored_metric_median(mode, model, dataset)
+        return -np.inf if v is None else round(v, 3)
+
+    picks = {}
+    for dataset in datasets:
+        scored = []
+        for model in sorted(models):
+            real = _stored_metric_median("standard", model, dataset)
+            if real is None:
+                continue
+            tiebreak = r3("arf_100", model, dataset) + r3("fhe_8", model, dataset)
+            scored.append((round(real, 3), tiebreak, model))
+        if scored:
+            # max on (real, tiebreak); among full ties the alphabetically first wins.
+            best = max(scored, key=lambda s: (s[0], s[1]))
+            picks[dataset] = best[2]
+    return picks
+
+
+# Row height of the 2x3 top-model grid. The full multipanel uses 1.30 in for six
+# rows; with two rows the panels can be roughly square at the same figure width.
+_ROC_TOP_ROW_HEIGHT_IN = 2.1
+
+
+def plot_roc_primary_top_model(preds, save_dir=FIGURES_DIR, cfg=None,
+                               viz_cfg_path="config/visualization.yaml"):
+    """
+    Primary-RQ ROC figure reduced to the best classifier per dataset (highest Real
+    ROC-AUC, see _top_model_per_dataset): one larger panel per dataset in a 2x3 grid,
+    drawn exactly as roc_curves_primary_multipanel. The panel title names the
+    dataset and the selected model.
+    Saved as: roc_curves_primary_top_model.{fmt}
+    """
+    import math
+
+    if cfg is None:
+        cfg = _load_viz_config(viz_cfg_path)
+    _apply_publication_style(cfg)
+
+    datasets = [d for d in _DATASET_LABELS if d in preds]
+    datasets += sorted(d for d in preds if d not in datasets)
+    models = sorted({m for d in datasets for m in preds.get(d, {})})
+    picks = _top_model_per_dataset(datasets, models)
+    datasets = [d for d in datasets if d in picks]
+    if not datasets:
+        return
+
+    panel_curves, labels, legend_handles = _primary_roc_parts(cfg)
+
+    n_boot, seed = _bootstrap_settings()
+    n_col = 3
+    n_row = math.ceil(len(datasets) / n_col)
+    tick_fs, label_fs = 7, 8
+    zoom = _roc_zoom(cfg)
+
+    legend_ncol = min(len(legend_handles), 6)
+    legend_rows = math.ceil(len(legend_handles) / legend_ncol)
+    fig_h       = _grid_fig_height(n_row, row_height=_ROC_TOP_ROW_HEIGHT_IN,
+                                   legend_rows=legend_rows)
+    bottom_frac = _grid_bottom_frac(fig_h, legend_rows=legend_rows)
+
+    fig, axes = plt.subplots(
+        n_row, n_col,
+        figsize=(_IEEE_FULL_WIDTH_IN, fig_h),
+        sharex=True, sharey=True,
+        squeeze=False,
+    )
+
+    for i, ax in enumerate(axes.flat):
+        if i >= len(datasets):
+            ax.axis("off")
+            continue
+        dataset = datasets[i]
+        model = picks[dataset]
+        r, c = divmod(i, n_col)
+        # Bottom-row x labels go to the last panel in each column, so a short final
+        # row still gets its ticks under the panels above the empty slots.
+        last_in_col = i + n_col >= len(datasets)
+
+        curves = panel_curves(preds, dataset, model, cfg)
+        if curves:
+            _draw_roc_panel(ax, curves, _ROC_FPR_GRID, labels, labels,
+                            n_boot, seed, zoom=zoom)
+
+        ax.tick_params(labelsize=tick_fs, length=3, pad=2,
+                       labelbottom=last_in_col, labelleft=(c == 0))
+        sns.despine(ax=ax)
+
+        ax.set_title(f"{_fmt_dataset(dataset)} ({_abbrev_model(model)})",
+                     fontsize=label_fs, pad=4)
+        if last_in_col:
+            ax.set_xlabel("False Positive Rate", fontsize=label_fs, labelpad=3)
+        _add_panel_label(ax, i, fontsize=label_fs, x=0.0)
+
+    fig.supylabel("True Positive Rate", fontsize=label_fs, x=0.012)
+
+    fig.legend(
+        handles=legend_handles,
+        fontsize=7,
+        ncol=legend_ncol,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.0),
+        frameon=False,
+        handletextpad=0.4,
+        columnspacing=1.2,
+    )
+    plt.tight_layout(rect=[0.028, bottom_frac, 1, 1])
+
+    base_save_path = Path(save_dir) / "roc_curves_primary_top_model"
+    _save_figure_both_formats(fig, base_save_path, bbox_inches="tight")
+    plt.close(fig)
 
 
 def plot_roc_fhe_precision_multipanel(preds, save_dir=FIGURES_DIR, cfg=None,
@@ -3162,6 +3296,7 @@ def _render_multipanel_figures(df_all, cfg):
     preds = load_predictions()
     if preds:
         plot_roc_primary_multipanel(preds, cfg=cfg)
+        plot_roc_primary_top_model(preds, cfg=cfg)
         plot_roc_fhe_precision_multipanel(preds, cfg=cfg)
         plot_calibration_primary_multipanel(preds, cfg=cfg)
 
