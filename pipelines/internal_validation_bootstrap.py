@@ -10,6 +10,7 @@ import yaml
 import tempfile
 import os
 
+from src.dataset import Dataset
 from src.utils import atomic_path, load_config
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,13 @@ def _create_internal_validation_bootstrap_configs(seed: int, datasets: list[str]
         if ds_name in base_datasets:
             base_datasets[ds_name]["raw_path"]       = str(internal_validation_bootstrap_raw_dir       / f"{ds_name}.csv")
             base_datasets[ds_name]["processed_path"] = str(internal_validation_bootstrap_processed_dir / f"{ds_name}.csv")
+            # The source is deduplicated once, before resampling (see run()). The
+            # repeats in a with-replacement resample are the bootstrap itself, so
+            # preprocessing of the resample must not remove them.
+            base_datasets[ds_name]["preprocessing"] = {
+                **(base_datasets[ds_name].get("preprocessing") or {}),
+                "drop_duplicates": False,
+            }
         else:
             logger.warning(f"Dataset '{ds_name}' not found in base config; skipping raw_path override.")
 
@@ -187,15 +195,19 @@ def run(
     for dataset_name in targets_datasets:
         results[dataset_name] = {}
 
-        # Load original raw data
-        raw_path = Path("data/raw") / f"{dataset_name}.csv"
+        # Load the original data through Dataset.load() under the base config:
+        # declared columns only, missing-value markers recoded, and duplicate rows
+        # removed where the dataset enables it. Deduplication has to happen here,
+        # before resampling; done after, it would delete the bootstrap's repeats.
+        source   = Dataset(dataset_name, cfg=DATASETS_CFG, models_cfg=MODELS_CFG)
+        raw_path = source.raw_path
         if not raw_path.exists():
             logger.error(f"Raw data not found for dataset {dataset_name} at {raw_path}")
             results[dataset_name]["error"] = f"Raw data not found: {raw_path}"
             continue
 
-        df_original = pd.read_csv(raw_path)
-        logger.info(f"Loaded original raw data for {dataset_name}: {df_original.shape}")
+        df_original = source.load()
+        logger.info(f"Loaded original data for {dataset_name}: {df_original.shape}")
 
         # Create internal validation bootstrap sample
         df_boot = _internal_validation_bootstrap_dataframe(df_original, seed)

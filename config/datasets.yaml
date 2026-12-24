@@ -11,11 +11,20 @@
 #   target        Target column name
 #
 # PREPROCESSING:
+#   drop_duplicates   Drop rows that exactly repeat an earlier row (all declared
+#                     features + the binarized target). Default: true. Runs on the
+#                     whole file before the train/test split, so no record can sit
+#                     in both. Rows with identical features but a different label
+#                     are kept and counted in the log.
+#
+#   zero_as_missing   Columns in which a raw 0 means "not measured". Those zeros
+#                     become NaN before deduplication and imputation.
+#
 #   binarize_target:
 #     enabled     Set to true to binarize the target column
 #     threshold   Values >= threshold → 1, values < threshold → 0
 #
-#   numeric / categorical:
+#   numeric / binary / categorical:
 #     columns     Columns to apply the steps to
 #     steps       Ordered list of preprocessing steps to apply
 #
@@ -25,7 +34,11 @@
 #     - standard_scale    Standardize to zero mean and unit variance
 #     - minmax_scale      Scale to [0, 1] range
 #
-#   Available categorical steps:
+#   Available binary steps (0/1 columns; never scaled, so they stay exactly 0/1
+#   and synthesizers model them as binary rather than continuous):
+#     - impute_mode       Fill missing values with most frequent value
+#
+#   Available categorical steps (nominal codes, i.e. no meaningful order):
 #     - impute_mode       Fill missing values with most frequent value
 #     - onehot_encode     One-hot encode the column
 #
@@ -36,26 +49,38 @@
 #
 # =============================================================================
 
+# cp (chest pain type), restecg, slope and thal are nominal codes and are one-hot
+# encoded; ca (number of major vessels, 0-3) is a count and stays numeric.
 heart_disease:
   features: [age, sex, cp, trestbps, chol, fbs, restecg, thalach, exang, oldpeak, slope, ca, thal]
   target: num
   preprocessing:
+    drop_duplicates: true
     binarize_target:
       enabled: true
       threshold: 1
     numeric:
-      columns: [age, sex, cp, trestbps, chol, fbs, restecg, thalach, exang, oldpeak, slope, ca, thal]
+      columns: [age, trestbps, chol, thalach, oldpeak, ca]
       steps:
         - impute_median
         - standard_scale
+    binary:
+      columns: [sex, fbs, exang]
+      steps: [impute_mode]
     categorical:
-      columns: []
-      steps: []
+      columns: [cp, restecg, slope, thal]
+      steps: [impute_mode, onehot_encode]
 
+# The raw file records a missing measurement as 0 in Glucose, BloodPressure,
+# SkinThickness, Insulin and BMI (none of which can be 0 in a living patient);
+# zero_as_missing turns those into NaN so impute_median fills them. A 0 in
+# Pregnancies is a real value and is kept.
 diabetes:
   features: [Pregnancies, Glucose, BloodPressure, SkinThickness, Insulin, BMI, DiabetesPedigreeFunction, Age]
   target: Outcome
   preprocessing:
+    drop_duplicates: true
+    zero_as_missing: [Glucose, BloodPressure, SkinThickness, Insulin, BMI]
     binarize_target:
       enabled: false
       threshold: null
@@ -72,6 +97,7 @@ maternal_health_risk:
   features: [Age, SystolicBP, DiastolicBP, BS, BodyTemp, HeartRate]
   target: RiskLevel
   preprocessing:
+    drop_duplicates: true
     binarize_target:
       enabled: true
       threshold: 1
@@ -109,6 +135,7 @@ cardiotocography:
   features: [LB, AC, FM, UC, DL, DS, DP, ASTV, MSTV, ALTV, MLTV, Width, Min, Max, Nmax, Nzeros, Mode, Mean, Median, Variance, Tendency]
   target: NSP
   preprocessing:
+    drop_duplicates: true
     binarize_target:
       # NSP: 1 = Normal, 2 = Suspect, 3 = Pathologic. Threshold 2 splits normal
       # from any abnormality, matching how heart_disease and maternal_health_risk
@@ -127,21 +154,27 @@ cardiotocography:
 # `BI-RADS` is deliberately absent from `features`: it is the radiologist's own
 # assessment of the mass, labelled non-predictive by the dataset authors, and is
 # dropped at load time.
+#
+# drop_duplicates is off: with BI-RADS gone, a row is Age plus three codes of 4-5
+# levels each, so identical rows are expected between distinct patients and are
+# not evidence of a repeated record. Shape and Margin are nominal codes and are
+# one-hot encoded; Density is ordinal (1 high ... 4 fat-containing) and stays numeric.
 mammographic_mass:
   features: [Age, Shape, Margin, Density]
   target: Severity
   preprocessing:
+    drop_duplicates: false
     binarize_target:
       enabled: false
       threshold: null
     numeric:
-      columns: [Age, Shape, Margin, Density]
+      columns: [Age, Density]
       steps:
         - impute_median
         - standard_scale
     categorical:
-      columns: []
-      steps: []
+      columns: [Shape, Margin]
+      steps: [impute_mode, onehot_encode]
 
 # `time` is deliberately absent from `features`: it is the follow-up duration in
 # days, is not available at prediction time, and on its own dominates death_event.
@@ -150,14 +183,18 @@ heart_failure:
   features: [age, anaemia, creatinine_phosphokinase, diabetes, ejection_fraction, high_blood_pressure, platelets, serum_creatinine, serum_sodium, sex, smoking]
   target: death_event
   preprocessing:
+    drop_duplicates: true
     binarize_target:
       enabled: false
       threshold: null
     numeric:
-      columns: [age, anaemia, creatinine_phosphokinase, diabetes, ejection_fraction, high_blood_pressure, platelets, serum_creatinine, serum_sodium, sex, smoking]
+      columns: [age, creatinine_phosphokinase, ejection_fraction, platelets, serum_creatinine, serum_sodium]
       steps:
         - impute_median
         - standard_scale
+    binary:
+      columns: [anaemia, diabetes, high_blood_pressure, sex, smoking]
+      steps: [impute_mode]
     categorical:
       columns: []
       steps: []

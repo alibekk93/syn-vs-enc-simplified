@@ -34,6 +34,13 @@ CATEGORICAL_STEPS = {
     "onehot_encode": None,  # handled separately — changes column layout
 }
 
+# 0/1 columns are imputed but never scaled: they must stay exactly 0/1 in the
+# processed file, because synthesizers recognize a binary column by its values
+# (see NFlowWrapper.fit) and would otherwise model it as continuous.
+BINARY_STEPS = {
+    "impute_mode": CATEGORICAL_STEPS["impute_mode"],
+}
+
 
 class Dataset:
     """
@@ -96,7 +103,14 @@ class Dataset:
         return df
 
     def load(self) -> pd.DataFrame:
-        """Load raw CSV and assign column names from config."""
+        """Load raw CSV, keep the declared columns, recode missing-value markers
+        ("?" and, per dataset, zeros) as NaN, and drop duplicate rows.
+
+        Every step here is fit-free and row-wise, so it runs on the whole file
+        before preprocess() draws the train/test split. Removing duplicates must
+        happen before that draw, or copies of one record could land in both train
+        and test.
+        """
         path = self.raw_path
         logger.info(f"[{self.name}] Loading from {path}")
         df = pd.read_csv(path)
@@ -138,8 +152,12 @@ class Dataset:
                 )
                 df = df[all_cols]
 
-        df.replace("?", np.nan, inplace=True)
+        df = df.replace("?", np.nan)
+        df = self._zero_as_missing(df)
         logger.info(f"[{self.name}] Loaded {len(df)} rows, {len(df.columns)} columns")
+
+        if (self.cfg.get("preprocessing") or {}).get("drop_duplicates", True):
+            df = self._drop_duplicates(df)
         return df
 
     def preprocess(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -157,7 +175,8 @@ class Dataset:
 
         Two things this relies on, both enforced here: the target is binarized
         before the draw, so the stratify labels match what the splitters see; and
-        no step reorders or drops rows, only columns.
+        no step reorders or drops rows, only columns. Duplicate rows are removed
+        earlier, in load(), so the draw already sees the final row count.
         """
         df   = df.copy()
         prep = self.cfg.get("preprocessing", {})
@@ -193,6 +212,22 @@ class Dataset:
                 df[num_cols] = NUMERIC_STEPS[step](df, num_cols, train_idx)
                 logger.info(f"[{self.name}] [numeric] {step} → {num_cols}")
 
+        # --- Binary (0/1; imputed, never scaled) ---
+        bin_cfg  = prep.get("binary", {})
+        bin_cols = [c for c in (bin_cfg.get("columns") or []) if c in df.columns]
+        if bin_cols:
+            df[bin_cols] = df[bin_cols].astype(float)
+            for step in (bin_cfg.get("steps") or []):
+                if step not in BINARY_STEPS:
+                    raise ValueError(f"Unknown binary step: '{step}'")
+                df[bin_cols] = BINARY_STEPS[step](df, bin_cols, train_idx)
+                logger.info(f"[{self.name}] [binary] {step} → {bin_cols}")
+            not_binary = [c for c in bin_cols if not set(df[c].dropna().unique()) <= {0, 1}]
+            if not_binary:
+                raise ValueError(
+                    f"[{self.name}] Columns listed as binary hold values other than 0/1: {not_binary}"
+                )
+
         # --- Categorical ---
         cat_cfg  = prep.get("categorical", {})
         cat_cols = [c for c in (cat_cfg.get("columns") or []) if c in df.columns]
@@ -224,6 +259,67 @@ class Dataset:
     # Internal
     # ------------------------------------------------------------------
 
+    def _zero_as_missing(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Recode 0 as NaN in the columns where the raw file uses it for a missing
+        measurement (e.g. diabetes: a glucose or BMI of 0 is not a reading)."""
+        cols = (self.cfg.get("preprocessing") or {}).get("zero_as_missing") or []
+        if not cols:
+            return df
+        absent = [c for c in cols if c not in df.columns]
+        if absent:
+            raise KeyError(f"[{self.name}] zero_as_missing lists columns not in the data: {absent}")
+
+        vals = df[cols].astype(float)
+        zeros = (vals == 0).sum()
+        df[cols] = vals.mask(vals == 0)
+        logger.info(f"[{self.name}] Zeros recoded as missing: {zeros.to_dict()}")
+        return df
+
+    def _drop_duplicates(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Drop every row that exactly repeats an earlier one.
+
+        The target is compared as the models will see it, i.e. after
+        binarization, so rows that differ only in raw target level (heart_disease
+        num 2 vs 3) count as duplicates. The kept row's raw target is unchanged;
+        preprocess() binarizes it as usual.
+
+        Rows with identical features but a different label are not duplicates and
+        are kept; their count is logged, since it measures label noise.
+        """
+        key = df.copy()
+        has_target = bool(self.target) and self.target in key.columns
+        if has_target:
+            bin_cfg = (self.cfg.get("preprocessing") or {}).get("binarize_target", {})
+            key[self.target] = self._binarized(key[self.target], bin_cfg)
+
+        repeat = key.duplicated()
+        n_before = len(df)
+        df = df.loc[~repeat].reset_index(drop=True)
+        logger.info(
+            f"[{self.name}] Dropped {int(repeat.sum())} duplicate row(s): "
+            f"{n_before} → {len(df)} rows"
+        )
+
+        feats = [c for c in key.columns if c != self.target]
+        if has_target and feats:
+            conflicting = int(key.loc[~repeat].duplicated(subset=feats, keep=False).sum())
+            if conflicting:
+                logger.warning(
+                    f"[{self.name}] {conflicting} kept row(s) share identical features "
+                    f"with a row of the other class"
+                )
+        return df
+
+    def _binarized(self, y: pd.Series, cfg: dict) -> pd.Series:
+        """Target as 0/1 under binarize_target: 1 if value >= threshold. Returned
+        unchanged when binarization is disabled."""
+        if not cfg.get("enabled"):
+            return y
+        threshold = cfg.get("threshold")
+        if threshold is None:
+            raise ValueError(f"[{self.name}] binarize_target is enabled but threshold is not set")
+        return (y >= threshold).astype(int)
+
     def _binarize_target(self, df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         """Binarize target column: 0 if value < threshold, 1 if value >= threshold."""
         if not cfg.get("enabled"):
@@ -232,12 +328,8 @@ class Dataset:
             logger.warning(f"[{self.name}] Binarize target enabled but '{self.target}' not found")
             return df
 
-        threshold = cfg.get("threshold")
-        if threshold is None:
-            raise ValueError(f"[{self.name}] binarize_target is enabled but threshold is not set")
-
-        df[self.target] = (df[self.target] >= threshold).astype(int)
-        logger.info(f"[{self.name}] Binarized '{self.target}' with threshold={threshold}")
+        df[self.target] = self._binarized(df[self.target], cfg)
+        logger.info(f"[{self.name}] Binarized '{self.target}' with threshold={cfg.get('threshold')}")
         return df
 
     def _onehot(self, df: pd.DataFrame, cols: list, tr) -> pd.DataFrame:
