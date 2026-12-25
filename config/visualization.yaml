@@ -192,6 +192,11 @@ significance:
     "**":  0.01
     "*":   0.05
 
+# Primary prediction metric (2026-12-24: F1, replacing ROC-AUC). The single switch read by
+# the multipanel violin and synthesis-scale figures, scripts/report_aggregates.py and
+# scripts/render_tables.py. ROC-AUC stays in every table and in the ROC-curve figures.
+primary_metric: f1
+
 metrics:
   - accuracy
   - precision

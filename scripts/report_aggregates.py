@@ -54,6 +54,11 @@ N_BITS = [2, 4, 6, 8, 10, 12]
 # The two operating points the mode comparison is pinned to. Nothing is ever pooled
 # across synthesis scales or across precisions; the sweeps are reported per level.
 PRIMARY_MODES = ["standard", "fhe_8"] + [f"{g}_100" for g in GENERATORS]
+# The primary prediction metric, from the one switch in config/visualization.yaml that the
+# figures also read (F1 since 2026-12-24, replacing ROC-AUC). The mode table still shows all
+# five METRICS; this picks what the headline sections, the sort and the paired gaps use.
+PRIMARY = _load_viz_config().get("primary_metric", "roc_auc")
+PRIMARY_LABEL = {"roc_auc": "ROC-AUC", "f1": "F1"}.get(PRIMARY, PRIMARY)
 
 
 def _select(df, key):
@@ -108,12 +113,12 @@ def utility(df, **_):
     std = _select(df, "standard")
     rows = []
     for model in MODELS:
-        per_dataset = _cells(std[std["model"] == model], ["dataset"], "roc_auc")
+        per_dataset = _cells(std[std["model"] == model], ["dataset"], PRIMARY)
         rows.append([model, _f(per_dataset.median()),
                      f"{_f(per_dataset.min())} to {_f(per_dataset.max())}"])
-    overall = _cells(std, ["dataset", "model"], "roc_auc")
+    overall = _cells(std, ["dataset", "model"], PRIMARY)
     rows.append(["**all**", f"**{_f(overall.median())}**", ""])
-    print(_table(["classifier", "ROC-AUC", "range over datasets"], rows), "\n")
+    print(_table(["classifier", PRIMARY_LABEL, "range over datasets"], rows), "\n")
 
     print("## Prediction performance by mode (median over the 18 cells)\n")
     print("Generators at the 100% synthesis scale, FHE at 8 bits. Interval columns are "
@@ -131,10 +136,11 @@ def utility(df, **_):
                          f"({_f(per_cell.quantile(0.025).median())} to "
                          f"{_f(per_cell.quantile(0.975).median())})")
         rows.append([mode] + cells)
-    rows.sort(key=lambda r: float(r[-1].split()[0]), reverse=True)
+    sort_col = 1 + METRICS.index(PRIMARY)
+    rows.sort(key=lambda r: float(r[sort_col].split()[0]), reverse=True)
     print(_table(["mode"] + METRICS, rows), "\n")
 
-    print("## ROC-AUC by dataset and by classifier\n")
+    print(f"## {PRIMARY_LABEL} by dataset and by classifier\n")
     for keys, title in ((["dataset"], "dataset"), (["model"], "classifier")):
         levels = sorted(df[keys[0]].dropna().unique())
         rows = []
@@ -143,7 +149,7 @@ def utility(df, **_):
             if sub.empty:
                 continue
             per = _cells(sub, keys + (["model"] if keys == ["dataset"] else ["dataset"]),
-                         "roc_auc").groupby(level=0).median()
+                         PRIMARY).groupby(level=0).median()
             rows.append([mode] + [_f(per.get(v)) for v in levels])
         print(f"By {title}:\n")
         print(_table(["mode"] + levels, rows), "\n")
@@ -151,11 +157,11 @@ def utility(df, **_):
 
 def sweeps(df, **_):
     """Synthesis scale and quantization precision, each level reported on its own."""
-    print("## Synthesis scale (ROC-AUC, median over the 18 cells)\n")
+    print(f"## Synthesis scale ({PRIMARY_LABEL}, median over the 18 cells)\n")
     rows = []
     for gen in GENERATORS:
         vals = [_cells(_select(df, f"{gen}_{s}"), ["dataset", "model"],
-                       "roc_auc").median() for s in SCALES]
+                       PRIMARY).median() for s in SCALES]
         rows.append([gen] + [_f(v) for v in vals] + [f"{vals[-1] - vals[0]:+.3f}"])
     print(_table(["generator"] + [f"{s}%" for s in SCALES] + ["100 to 300"], rows), "\n")
 
@@ -166,17 +172,17 @@ def sweeps(df, **_):
         cells = []
         for model in MODELS:
             m = sub[sub["model"] == model]
-            cells.append(_f(_cells(m, ["dataset"], "roc_auc").median()))
+            cells.append(_f(_cells(m, ["dataset"], PRIMARY).median()))
             cells.append(_f(_cells(m, ["dataset"], "inf_time_per_sample").median(), 4))
         rows.append([nb] + cells)
     plain = _select(df, "standard")
     rows.append(["plaintext"] + [
         v for model in MODELS for v in (
-            _f(_cells(plain[plain["model"] == model], ["dataset"], "roc_auc").median()),
+            _f(_cells(plain[plain["model"] == model], ["dataset"], PRIMARY).median()),
             _f(_cells(plain[plain["model"] == model], ["dataset"],
                       "inf_time_per_sample").median(), 6))
     ])
-    print(_table(["n_bits"] + [f"{m} {c}" for m in MODELS for c in ("ROC-AUC", "s/sample")],
+    print(_table(["n_bits"] + [f"{m} {c}" for m in MODELS for c in (PRIMARY_LABEL, "s/sample")],
                  rows), "\n")
 
 
@@ -216,7 +222,7 @@ def cost(df, **_):
 
 def gaps(_df, replicates=None, **__):
     """Paired median differences against the real-data baseline."""
-    print("## Median paired gap to real data (positive = the privacy mode is worse)\n")
+    print(f"## Median paired {PRIMARY_LABEL} gap to real data (positive = the privacy mode is worse)\n")
     print("Median of the replicate-wise differences, per cell, then the median over "
           "cells. Not median(real) minus median(mode): medians do not subtract. The "
           "significance verdicts live in results/stats/ and are unaffected by this "
@@ -255,7 +261,7 @@ def main(argv):
 
     df = load_simple_bootstrap()
     df = df[~df["dataset"].isin(EXCLUDED_DATASETS)]
-    replicates = {k: v for k, v in _load_replicates("results/metrics", "roc_auc").items()
+    replicates = {k: v for k, v in _load_replicates("results/metrics", PRIMARY).items()
                   if k[0] not in EXCLUDED_DATASETS}
 
     print("# Aggregate report (medians, CPU seconds)\n")

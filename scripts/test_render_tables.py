@@ -14,7 +14,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.render_tables import STATS_DIR, SECTIONS, _load
+from scripts.render_tables import PRIMARY, STATS_DIR, SECTIONS, _load
 
 
 def emit(section):
@@ -26,11 +26,13 @@ def emit(section):
 
 df = _load()
 
-# 1. Every prespecified contrast is present, and its verdict is the CSV's verdict.
+# 1. Every prespecified contrast is present, and its verdict is the CSV's verdict. Only the
+#    PRIMARY metric counts: the ROC-AUC and F1 tables share results/stats/.
 rows = emit("s4contrasts")
 stats = pd.concat([pd.read_csv(p) for p in sorted(Path(STATS_DIR).glob("*.csv"))])
+stats = stats[stats["metric"] == PRIMARY]
 assert len(rows) == 648, f"expected 648 contrast rows, got {len(rows)}"
-assert len(stats) == 648, f"results/stats holds {len(stats)} contrasts, not 648"
+assert len(stats) == 648, f"results/stats holds {len(stats)} {PRIMARY} contrasts, not 648"
 for row, sig in zip(rows, stats["significant_holm"]):
     verdict = row.rsplit("&", 1)[1].strip().removesuffix(r"\\").strip()
     assert verdict == ("yes" if sig else "no"), f"significance drifted on: {row}"
