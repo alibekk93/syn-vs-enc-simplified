@@ -33,7 +33,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.report_aggregates import EXCLUDED_DATASETS, GENERATORS, MODELS, N_BITS, PRIMARY
+from scripts.report_aggregates import EXCLUDED_DATASETS, GENERATORS, MODELS, N_BITS
 from src.utils import parse_filename_metadata
 from src.visualization import _load_viz_config, _radar_cfg
 
@@ -167,20 +167,20 @@ def _by_dataset(df, mode, model):
 
 
 def fhe(df):
-    """tab:fhe: the PRIMARY metric and encrypted-inference time per precision, plus plaintext."""
+    """tab:fhe: ROC-AUC and encrypted-inference time per precision, plus plaintext."""
     for nb in N_BITS:
-        perf, times = [], []
+        auc, times = [], []
         for model in MODELS:
             sub = _by_dataset(df, f"fhe_{nb}", model)
-            perf.append(_ci(sub[f"{PRIMARY}_median"].median(),
-                            sub[f"{PRIMARY}_ci_low"].median(),
-                            sub[f"{PRIMARY}_ci_high"].median()))
+            auc.append(_ci(sub["roc_auc_median"].median(),
+                           sub["roc_auc_ci_low"].median(),
+                           sub["roc_auc_ci_high"].median()))
             times.append(_secs(sub["inf_time_per_sample"].median()))
-        print(_row(nb, *perf, *times))
+        print(_row(nb, *auc, *times))
     print(r"\midrule")
     plain = [_by_dataset(df, "standard", m) for m in MODELS]
     print(_row("Plaintext",
-               *(f"{s[f'{PRIMARY}_median'].median():.3f}" for s in plain),
+               *(f"{s['roc_auc_median'].median():.3f}" for s in plain),
                *(_secs(s["inf_time_per_sample"].median()) for s in plain)))
 
 
@@ -254,10 +254,11 @@ def s3modes(df):
     runner-up, over all seven rows. Marking runs after the sort because it has to mark rows
     in the order they are emitted, though which row wins does not depend on that order.
 
-    The row order is the raw median of the PRIMARY metric while the marks rank the printed
-    one, so the two can disagree where a pair prints alike. Under ROC-AUC (before 2026-12-24)
-    ARF led FHE by 0.0005 (0.8641 against 0.8637) and sorted above it, but both printed 0.864
-    and the interval broke the tie the other way, putting the underline on FHE.
+    The row order is the raw ROC-AUC median while the marks rank the printed one, so the two
+    can disagree where a pair prints alike: ARF leads FHE by 0.0005 (0.8641 against 0.8637)
+    and sorts above it, but both print 0.864 and the interval breaks the tie the other way,
+    putting the ROC-AUC underline on FHE. The caption already tells the reader the row order
+    asserts no ordering between those two.
     """
     modes = ["standard", f"fhe_{FHE_BITS}"] + [f"{g}_{SYNTH_SCALE}" for g in GENERATORS]
     rows = []
@@ -266,7 +267,7 @@ def s3modes(df):
         cells = [_cell(sub[f"{m}_median"].median(),
                        sub[f"{m}_ci_low"].median(),
                        sub[f"{m}_ci_high"].median()) for m in TABLE_METRICS]
-        rows.append((sub[f"{PRIMARY}_median"].median(), _mode_label(mode), cells))
+        rows.append((sub["roc_auc_median"].median(), _mode_label(mode), cells))
     rows.sort(key=lambda r: r[0], reverse=True)
     block = _mark_best([cells for _, _, cells in rows], underline_second=True)
     for (_, label, _), row in zip(rows, block):
@@ -274,16 +275,10 @@ def s3modes(df):
 
 
 def s4contrasts(_df):
-    """
-    tab:s4contrasts: all 648 prespecified contrasts, in results/stats/ file order.
-
-    Only PRIMARY-metric rows: the ROC-AUC and F1 tables share results/stats/, so without the
-    filter both sets would be emitted (1,296 rows).
-    """
+    """tab:s4contrasts: all 648 prespecified contrasts, in results/stats/ file order."""
     for path in sorted(Path(STATS_DIR).glob("*.csv")):
         family = path.stem.split("_")[0]
-        stats = pd.read_csv(path)
-        for _, r in stats[stats["metric"] == PRIMARY].iterrows():
+        for _, r in pd.read_csv(path).iterrows():
             print(_row(family,
                        DATASETS[r["dataset"]][1],
                        CLASSIFIERS[r["model"]],

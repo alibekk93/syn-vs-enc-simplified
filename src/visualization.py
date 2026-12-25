@@ -3287,13 +3287,10 @@ def _render_multipanel_figures(df_all, cfg):
     per-sample scores in results/predictions rather than the bootstrap dataframe, so
     they load their own data instead of taking df_all.
     """
-    # The two metric-specific multipanels follow the configured primary metric; the ROC
-    # figures below plot ROC curves whatever the primary metric is.
-    primary = cfg.get("primary_metric", "roc_auc")
     plot_fhe_training_breakdown_multipanel(df_all, cfg=cfg)
     plot_fhe_complexity_cost_multipanel(df_all, cfg=cfg)
-    plot_synth_scale_lines_multipanel(df_all, metric=primary, cfg=cfg)
-    plot_violinplot_multipanel(df_all, metric=primary, cfg=cfg)
+    plot_synth_scale_lines_multipanel(df_all, cfg=cfg)
+    plot_violinplot_multipanel(df_all, metric="roc_auc", cfg=cfg)
     plot_radar_overview_multipanel(df_all, cfg=cfg)
 
     preds = load_predictions()

@@ -94,7 +94,7 @@ Under every rule, two modes with identical predictions give p = 1.0.
 
 ### The prespecified analyses
 
-All analyses use F1 as the primary metric (since 2026-12-24; `primary_metric` in `config/visualization.yaml`, which the figures and the table/report scripts read) and a **one-sided** difference test, since each contrast has a logical direction. Scope is the seven datasets in `config/datasets.yaml`; `--datasets` is passed explicitly below so a stale result file from a retired dataset cannot silently enter a contrast. `--side` is read relative to `mode_a`, which the reference design pins to the reference, so a vs-Real contrast (reference `standard`) uses `--side greater` to mean "the method is worse than Real".
+All analyses use ROC-AUC and a **one-sided** difference test, since each contrast has a logical direction. Scope is the seven datasets in `config/datasets.yaml`; `--datasets` is passed explicitly below so a stale result file from a retired dataset cannot silently enter a contrast. `--side` is read relative to `mode_a`, which the reference design pins to the reference, so a vs-Real contrast (reference `standard`) uses `--side greater` to mean "the method is worse than Real".
 
 ```
 DATASETS="cardiotocography diabetes gestational_diabetes heart_disease heart_failure mammographic_mass maternal_health_risk"
@@ -102,33 +102,31 @@ DATASETS="cardiotocography diabetes gestational_diabetes heart_disease heart_fai
 # A1  Primary, synthetic leg: each generator at scale 100 vs Real.
 #     mode_a = standard, so "generator worse than Real" is standard > generator,
 #     i.e. --side greater. Non-significant = valid replacement. 5 contrasts per cell.
-python main.py paired-bootstrap-tests --metric f1 --modes standard '*_100' --reference standard \
+python main.py paired-bootstrap-tests --modes standard '*_100' --reference standard \
   --side greater --datasets $DATASETS \
-  --output results/stats/A1_synth_vs_real__f1.csv
+  --output results/stats/a1_synth_vs_real.csv
 
 # A2  Primary, FHE leg (also RQ2 saturation): each bit width vs Real.
 #     Same direction as A1: --side greater. Saturation = smallest n_bits that is
 #     not significantly worse than Real, read per model. 6 contrasts per cell.
-python main.py paired-bootstrap-tests --metric f1 --modes standard 'fhe_*' --reference standard \
+python main.py paired-bootstrap-tests --modes standard 'fhe_*' --reference standard \
   --side greater --datasets $DATASETS \
-  --output results/stats/A2_fhe_vs_real__f1.csv
+  --output results/stats/a2_fhe_vs_real.csv
 # A2 secondary, dose-response: adjacent bit widths, "more bits better".
 #     mode_a = the lower bit width, so mode_b > mode_a is --side less. 5 contrasts.
-python main.py paired-bootstrap-tests --metric f1 --modes 'fhe_*' --comparison adjacent \
+python main.py paired-bootstrap-tests --modes 'fhe_*' --comparison adjacent \
   --side less --datasets $DATASETS \
-  --output results/stats/A4_bits_adjacent__f1.csv
+  --output results/stats/a2_fhe_adjacent.csv
 
 # A3  RQ1, synthesis scale: 150/200/250/300 vs 100 within each generator.
 #     mode_a = <gen>_100, so "larger scale better" is mode_b > mode_a, i.e.
 #     --side less. 4 contrasts per cell, one run per generator.
 for g in arf bayesian_network ctgan gaussian_copula nflow; do
-  python main.py paired-bootstrap-tests --metric f1 --modes "${g}_*" --reference "${g}_100" \
+  python main.py paired-bootstrap-tests --modes "${g}_*" --reference "${g}_100" \
     --side less --datasets $DATASETS \
-    --output "results/stats/A3_scale_${g}__f1.csv"
+    --output "results/stats/a3_scale__${g}.csv"
 done
 ```
-
-The ROC-AUC versions (now secondary) are the same eight commands with `--metric roc_auc` and no `__f1` suffix; both sets live in `results/stats/`. Every reader filters on the CSVs' `metric` column (`_significant_vs_real` for the violin markers, `scripts/render_tables.py` for the contrast table), so the two sets do not mix.
 
 A1's `'*_100'` glob resolves to the five generators at synthesis scale 100 and excludes `standard` and the FHE modes, since neither carries a `_100` suffix; `standard` is added back explicitly as the reference. **RQ3** (where system-level costs concentrate) is descriptive resource profiling, not a significance test, and generator ranking ("which generator loses least") is read descriptively from the A1 mean gaps and their CIs rather than as a separate test family.
 
