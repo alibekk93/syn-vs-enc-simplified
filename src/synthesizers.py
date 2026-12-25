@@ -38,10 +38,12 @@ def _load_sdv() -> dict:
     global _SDV
     if _SDV is None:
         from sdv.single_table import GaussianCopulaSynthesizer, CTGANSynthesizer
-        from sdv.metadata import Metadata
+        from sdv.metadata import Metadata, SingleTableMetadata
+        import sdv as _sdv_pkg
 
         for _lib in ("sdv", "rdt", "copulas"):
             logging.getLogger(_lib).setLevel(logging.WARNING)
+        logger.info(f"Using sdv {getattr(_sdv_pkg, '__version__', 'unknown')}")
 
         _SDV = {
             "classes": {
@@ -49,8 +51,24 @@ def _load_sdv() -> dict:
                 "ctgan": CTGANSynthesizer,
             },
             "Metadata": Metadata,
+            "SingleTableMetadata": SingleTableMetadata,
         }
     return _SDV
+
+
+def _detect_sdv_metadata(sdv: dict, df):
+    """Single-table metadata for df, on old and new SDV alike.
+
+    Metadata.detect_from_dataframe only exists in recent SDV releases; older ones
+    (e.g. the DRAC wheelhouse build) ship a Metadata class without it. Every SDV
+    1.x has SingleTableMetadata, whose instance method detects in place, and both
+    synthesizers accept either object.
+    """
+    if hasattr(sdv["Metadata"], "detect_from_dataframe"):
+        return sdv["Metadata"].detect_from_dataframe(df)
+    metadata = sdv["SingleTableMetadata"]()
+    metadata.detect_from_dataframe(df)
+    return metadata
 
 
 def _load_native() -> dict:
@@ -300,7 +318,7 @@ class Synthesizer:
 
         if self.library == "sdv":
             sdv = _load_sdv()
-            metadata = sdv["Metadata"].detect_from_dataframe(self.df)
+            metadata = _detect_sdv_metadata(sdv, self.df)
             logger.debug(f"[{self.name}] Metadata detected for {len(self.df.columns)} columns")
 
             if not params.get("numerical_distributions"):
