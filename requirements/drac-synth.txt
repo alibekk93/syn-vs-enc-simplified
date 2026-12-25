@@ -1,5 +1,5 @@
 -r base.txt
-sdv
+sdv<2   # 2.x dropped the metadata-detection API src/synthesizers.py uses (DRAC served 2.2.0)
 
 # DRAC has no internet access for pip dependency resolution, so torch must be
 # pinned to a wheel tag available in DRAC's offline wheelhouse.

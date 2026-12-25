@@ -38,8 +38,12 @@ def _load_sdv() -> dict:
     global _SDV
     if _SDV is None:
         from sdv.single_table import GaussianCopulaSynthesizer, CTGANSynthesizer
-        from sdv.metadata import Metadata, SingleTableMetadata
+        from sdv.metadata import Metadata
         import sdv as _sdv_pkg
+        try:
+            from sdv.metadata import SingleTableMetadata
+        except ImportError:  # removed in later releases
+            SingleTableMetadata = None
 
         for _lib in ("sdv", "rdt", "copulas"):
             logging.getLogger(_lib).setLevel(logging.WARNING)
@@ -57,18 +61,24 @@ def _load_sdv() -> dict:
 
 
 def _detect_sdv_metadata(sdv: dict, df):
-    """Single-table metadata for df, on old and new SDV alike.
+    """Single-table metadata for df, on any SDV 1.x release.
 
-    Metadata.detect_from_dataframe only exists in recent SDV releases; older ones
-    (e.g. the DRAC wheelhouse build) ship a Metadata class without it. Every SDV
-    1.x has SingleTableMetadata, whose instance method detects in place, and both
-    synthesizers accept either object.
+    The detection API moved between SDV releases: late 1.x has
+    Metadata.detect_from_dataframe; early 1.x only SingleTableMetadata, whose
+    instance method detects in place. SDV 2.x (seen on DRAC as 2.2.0) has neither,
+    which is why requirements/drac-synth.txt pins sdv<2.
     """
-    if hasattr(sdv["Metadata"], "detect_from_dataframe"):
-        return sdv["Metadata"].detect_from_dataframe(df)
-    metadata = sdv["SingleTableMetadata"]()
-    metadata.detect_from_dataframe(df)
-    return metadata
+    Metadata = sdv["Metadata"]
+    if hasattr(Metadata, "detect_from_dataframe"):
+        return Metadata.detect_from_dataframe(df)
+    if sdv["SingleTableMetadata"] is not None:
+        metadata = sdv["SingleTableMetadata"]()
+        metadata.detect_from_dataframe(df)
+        return metadata
+    raise RuntimeError(
+        "This SDV version offers neither Metadata.detect_from_dataframe nor "
+        "SingleTableMetadata; install sdv<2 (see requirements/drac-synth.txt)"
+    )
 
 
 def _load_native() -> dict:
