@@ -12,7 +12,8 @@ process, and checks every tree of every booster:
 
   imports   plain (xgboost only), torch (torch imported first),
             concrete (concrete.ml imported first, as src/fhe_models.py does),
-            concrete-fit (Concrete ML's own XGBClassifier, as the pipeline fits it)
+            concrete-fit (Concrete ML's XGBClassifier built by src/fhe_models.FHEModel,
+            exactly as the pipeline fits it, so it includes the n_jobs=1 fix)
   threads   OMP_NUM_THREADS and the other pools = 1, 4, 32 (the pipeline used 4)
   inputs    raw (processed CSV), q4 / q6 (per-feature uniform quantization to
             4 or 6 bits, as Concrete ML does before fitting its trees)
@@ -112,8 +113,13 @@ def child(imp, inp):
     fits = []
     for _ in range(2):
         if imp == "concrete-fit":
-            from concrete.ml.sklearn import XGBClassifier
-            est = XGBClassifier(n_bits=int(inp[1:]), **hp).fit(X_tr, y_tr)
+            # The estimator exactly as the FHE pipeline builds it.
+            sys.path.insert(0, str(ROOT))
+            from src.fhe_models import FHEModel
+            from src.utils import inject_n_bits, load_config
+            fhe_cfg = inject_n_bits(load_config(str(ROOT / "config/fhe.yaml")), int(inp[1:]))
+            est = FHEModel("xgboost", cfg=str(ROOT / "config/models.yaml"), fhe_cfg=fhe_cfg).model
+            est.fit(X_tr, y_tr)
             q_tr = est.quantize_input(X_tr).astype(float)
             q_te = est.quantize_input(X_te).astype(float)
             fits.append(check(est.sklearn_model, q_tr, q_te, y_te, eta))

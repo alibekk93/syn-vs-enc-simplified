@@ -222,6 +222,15 @@ class FHEModel:
 
         fhe_params = self.fhe_cfg.get("models", {}).get(name, {})
 
+        if name == "xgboost":
+            # Train the trees on one thread. Concrete ML imports torch, and once
+            # torch is imported, xgboost's multithreaded training here (3.2.0 on
+            # Trillium, at 4 and 32 threads) silently drops whole rows from its
+            # gradient histograms: the trees come out wrong but look normal. On
+            # one thread every fit is correct; see scripts/check_xgb_fit_integrity.py.
+            # Ten depth-3 trees on a few thousand rows take milliseconds.
+            params["n_jobs"] = 1
+
         if name != "mlp":
             if "n_bits" in fhe_params:
                 params["n_bits"] = fhe_params["n_bits"]
